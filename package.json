@@ -1,0 +1,27 @@
+{
+  "name": "opencode-tg-bridge",
+  "version": "0.1.0",
+  "description": "Telegram bridge for OpenCode v2: per-project forum topics, completion reports, two-way prompts, markdown, files and voice.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "LICENSE",
+    "tg-bridge.env.example"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "telegram",
+    "telegram-bot",
+    "topics"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}
