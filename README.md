@@ -107,6 +107,38 @@ Telegram-мост для **OpenCode v2**: присылает уведомлен�
 - **Вложения**: фото, документы (до 20 МБ), голосовые (если настроен STT). Подпись к фото становится текстом промта; без подписи — «Посмотри вложение.».
 - **`/ask текст`** — альтернатива обычному сообщению, если у бота включён privacy mode.
 
+### Локальный STT без облака (голосовые)
+
+В репозитории есть `stt_server.py` — локальный Whisper-совместимый сервер на `faster-whisper`, без OpenAI/Groq и без отправки аудио наружу.
+
+Требования: Python 3.10+, `ffmpeg` в `PATH` и пакет:
+
+```powershell
+python -m pip install faster-whisper
+```
+
+Запуск сервера (модель `small`, русский язык; первый запуск скачает модель в кэш HuggingFace):
+
+```powershell
+$env:STT_MODEL = "small"      # tiny | base | small | medium | large-v3
+$env:STT_LANGUAGE = "ru"      # пусто = автоопределение
+python .\stt_server.py --port 8008
+```
+
+Проверка одного файла без сервера:
+
+```powershell
+python .\stt_server.py voice.ogg
+```
+
+В `tg-bridge.env` укажите локальный endpoint (API-ключ не нужен):
+
+```
+TG_STT_URL=http://127.0.0.1:8008/v1/audio/transcriptions
+```
+
+Настройки сервера: `STT_MODEL`, `STT_DEVICE` (`cpu` по умолчанию, `cuda` при установленных CUDA/cuDNN), `STT_COMPUTE` (`int8` для CPU, `float16` для GPU), `STT_LANGUAGE`, `FFMPEG_BIN`. По умолчанию CPU `int8` — голосовое 5–10 секунд распознаётся за несколько секунд.
+
 ### Что происходит с файлами
 
 - Входящие файлы сохраняются в `tg-bridge.inbox/` (автоочистки пока нет).

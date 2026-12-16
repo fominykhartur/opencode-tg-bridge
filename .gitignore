@@ -19,3 +19,5 @@ tg-summary.inbox/
 # legacy local state (if plugin was installed as tg-summary)
 node_modules/
 npm-debug.log*
+__pycache__/
+*.pyc

@@ -9,6 +9,7 @@
   },
   "files": [
     "index.js",
+    "stt_server.py",
     "README.md",
     "LICENSE",
     "tg-bridge.env.example"
