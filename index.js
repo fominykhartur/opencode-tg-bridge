@@ -119,6 +119,16 @@ function cleanMd(text, limit, singleLine = false) {
   return s.trim().slice(0, limit);
 }
 
+function makeRequestBlock(userText, htmlBudget = Infinity) {
+  let raw = cleanMd(userText, 300, true);
+  while (raw) {
+    const block = `📝 <b>Запрос:</b> ${esc(raw)}`;
+    if (block.length <= htmlBudget) return block;
+    raw = raw.slice(0, Math.max(0, raw.length - 20)).trimEnd();
+  }
+  return "";
+}
+
 function esc(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -401,43 +411,100 @@ const IMG_EXT = {
   "image/gif": ".gif",
 };
 
-// Картинки, приложенные к промту в TUI/CLI (в тексте они видны как «Image 1») —
-// отправляем их в топик, чтобы было понятно, о каком вложении речь.
-async function sendImagesToTopics(images, projectKey) {
-  if (!images.length) return;
+// Картинки, приложенные к промту в TUI/CLI (в тексте они видны как «Image 1»),
+// отправляем первым сообщением ответа: альбомом с подписью «заголовок + запрос»,
+// а Итог ниже — реплаем на этот альбом. Возвращает chatId -> message_id альбома.
+async function sendRequestAlbum(images, projectKey, caption, sessionID) {
+  const anchors = new Map();
+  const valid = images.filter((img) =>
+    ["image/jpeg", "image/png", "image/webp"].includes(img.mime)
+  );
+  if (!valid.length) return anchors;
   mkdirSync(inboxDir, { recursive: true });
+
   for (const chatId of chatIds) {
-    const threadId = readTopics()[`${chatId}|${projectKey}`];
-    for (const img of images) {
-      let tmp = "";
-      try {
+    const files = [];
+    try {
+      for (const img of valid) {
         const ext = IMG_EXT[img.mime] || ".jpg";
-        tmp = join(
+        const tmp = join(
           inboxDir,
           `tg-request-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`
         );
         writeFileSync(tmp, Buffer.from(img.data, "base64"));
-        const fields = { chat_id: chatId, caption: "📝 Запрос (вложение)" };
-        if (threadId) fields.message_thread_id = threadId;
-        const large = statSync(tmp).size > 9 * 1024 * 1024;
-        const res = await callTgFile(
-          large ? "sendDocument" : "sendPhoto",
-          fields,
-          large ? "document" : "photo",
-          tmp
-        );
-        if (!res.ok) dbg(`send request image failed: ${res.description}`);
-      } catch (e) {
-        dbg(`send request image error: ${e?.message || e}`);
-      } finally {
-        if (tmp) {
+        if (statSync(tmp).size > 9 * 1024 * 1024) {
           try {
             unlinkSync(tmp);
           } catch {}
+          continue;
         }
+        files.push(tmp);
+      }
+      if (!files.length) continue;
+
+      const threadId = readTopics()[`${chatId}|${projectKey}`];
+      const baseFields = { chat_id: chatId };
+      if (threadId) baseFields.message_thread_id = threadId;
+
+      let messageId;
+      if (files.length === 1) {
+        const res = await callTgFile(
+          "sendPhoto",
+          { ...baseFields, caption, parse_mode: "HTML" },
+          "photo",
+          files[0]
+        );
+        if (!res.ok) {
+          dbg(`send request album failed chat=${chatId}: ${res.description}`);
+          continue;
+        }
+        messageId = res.result?.message_id;
+      } else {
+        const form = new FormData();
+        for (const [k, v] of Object.entries(baseFields)) form.append(k, String(v));
+        const media = files.map((_, i) => ({
+          type: "photo",
+          media: `attach://photo${i}`,
+          ...(i === 0 ? { caption, parse_mode: "HTML" } : {}),
+        }));
+        form.append("media", JSON.stringify(media));
+        files.forEach((file, i) => {
+          form.append(
+            `photo${i}`,
+            new Blob([readFileSync(file)], { type: mimeByExt(file) }),
+            basename(file)
+          );
+        });
+        const res = await fetch(`https://api.telegram.org/bot${token}/sendMediaGroup`, {
+          method: "POST",
+          body: form,
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || data?.ok === false) {
+          dbg(
+            `send request album failed chat=${chatId}: ${data?.description || res.status}`
+          );
+          continue;
+        }
+        messageId = Array.isArray(data.result) ? data.result[0]?.message_id : undefined;
+      }
+
+      if (messageId) {
+        anchors.set(chatId, messageId);
+        saveMessage(chatId, messageId, sessionID);
+        dbg(`request album chat=${chatId} msg=${messageId} photos=${files.length}`);
+      }
+    } catch (e) {
+      dbg(`send request album error: ${e?.message || e}`);
+    } finally {
+      for (const file of files) {
+        try {
+          unlinkSync(file);
+        } catch {}
       }
     }
   }
+  return anchors;
 }
 
 function extractLocalFiles(md, workdir) {
@@ -745,11 +812,12 @@ async function sendTg(text, projectKey, topicName, sessionID, replyToPrompt = tr
   );
 }
 
-async function sendTgParts(parts, projectKey, topicName, sessionID) {
+async function sendTgParts(parts, projectKey, topicName, sessionID, anchorIds) {
   const firstMsgIds = new Map();
   for (let i = 0; i < parts.length; i++) {
     await Promise.all(
       chatIds.map(async (chatId) => {
+        const anchor = i === 0 ? anchorIds?.get(chatId) : undefined;
         const firstId = i > 0 ? firstMsgIds.get(chatId) : undefined;
         const msgId = await sendToChat(
           chatId,
@@ -757,8 +825,8 @@ async function sendTgParts(parts, projectKey, topicName, sessionID) {
           topicName,
           parts[i],
           sessionID,
-          i === 0,
-          firstId
+          i === 0 && !anchor,
+          i === 0 ? anchor : firstId
         );
         if (i === 0 && msgId) firstMsgIds.set(chatId, msgId);
       })
@@ -942,15 +1010,35 @@ export default {
 
             const head = `🟢 <b>${esc(title)}</b>${duration ? ` — ${duration}` : ""}`;
             const requestBlock =
-              !fromTelegram && lastUserText
-                ? `📝 <b>Запрос:</b> ${esc(cleanMd(lastUserText, 300, true))}`
-                : "";
+              !fromTelegram && lastUserText ? makeRequestBlock(lastUserText) : "";
             const top = requestBlock ? `${head}\n\n${requestBlock}` : head;
+
+            // Вложения из TUI/CLI прикрепляем к первому сообщению ответа: альбом с подписью
+            // «заголовок + запрос», а «Итог» приходит реплаем уже на этот альбом.
+            let anchorIds = null;
+            if (!fromTelegram && requestImages.length) {
+              const limitedRequest =
+                !fromTelegram && lastUserText
+                  ? makeRequestBlock(lastUserText, Math.max(0, 1000 - head.length - 4))
+                  : "";
+              const caption = limitedRequest ? `${head}\n\n${limitedRequest}` : head;
+              anchorIds = await sendRequestAlbum(
+                requestImages,
+                projectKey,
+                caption,
+                sessionID
+              );
+              if (!anchorIds.size) anchorIds = null;
+            }
+            const albumSent = !!anchorIds;
+            const baseTop = albumSent ? "" : top;
+            const withTop = (body) => (baseTop ? `${baseTop}\n\n${body}` : body);
+
             const parts = [];
             if (!rawReply) {
-              parts.push(top);
+              parts.push(albumSent ? "💬 <b>Итог:</b>" : baseTop);
             } else if (rawReply.length <= 350) {
-              parts.push(`${top}\n\n💬 <b>Итог:</b>\n${mdToHtml(rawReply)}`);
+              parts.push(withTop(`💬 <b>Итог:</b>\n${mdToHtml(rawReply)}`));
             } else {
               const lines = rawReply.split("\n");
               const firstIdx = Math.max(0, lines.findIndex((l) => l.trim()));
@@ -962,14 +1050,18 @@ export default {
               if (chunks.length <= 1) {
                 const restHtml = mdToHtml(chunks[0] || restRaw);
                 parts.push(
-                  `${top}\n\n💬 <b>Итог:</b>\n${esc(brief)}${restHtml ? `\n<blockquote expandable>${restHtml}</blockquote>` : ""}`
+                  withTop(
+                    `💬 <b>Итог:</b>\n${esc(brief)}${restHtml ? `\n<blockquote expandable>${restHtml}</blockquote>` : ""}`
+                  )
                 );
               } else {
                 chunks.forEach((chunk, idx) => {
                   const html = mdToHtml(chunk);
                   if (idx === 0) {
                     parts.push(
-                      `${top}\n\n💬 <b>Итог:</b>\n${esc(brief)}\n<blockquote expandable>${html}</blockquote>`
+                      withTop(
+                        `💬 <b>Итог:</b>\n${esc(brief)}\n<blockquote expandable>${html}</blockquote>`
+                      )
                     );
                   } else {
                     parts.push(
@@ -980,10 +1072,7 @@ export default {
               }
             }
 
-            await sendTgParts(parts, projectKey, projectName, sessionID);
-            if (!fromTelegram && requestImages.length) {
-              await sendImagesToTopics(requestImages, projectKey);
-            }
+            await sendTgParts(parts, projectKey, projectName, sessionID, anchorIds);
             await sendFilesToTopics(outFiles, projectKey);
           } else {
             const errText = cleanMd(event.data?.error?.message, 300, true);
