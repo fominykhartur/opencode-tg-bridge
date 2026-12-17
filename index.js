@@ -734,18 +734,35 @@ async function sendToChat(
 
     const ensureTopic = async () => {
       if (threadId || noTopicsChats.has(chatId)) return;
-      const created = await callTg("createForumTopic", {
-        chat_id: chatId,
-        name: (topicName || basename(projectKey) || "project").slice(0, 128),
-      });
-      if (created.ok) {
+      const name = (topicName || basename(projectKey) || "project").slice(0, 128);
+      let created;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        created = await callTg("createForumTopic", { chat_id: chatId, name });
+        if (created.ok) break;
+        const desc = created.description || "";
+        const definitive =
+          /not a forum|chat_admin_required|not enough rights|need administrator rights|chat not found/i.test(
+            desc
+          );
+        if (definitive) {
+          noTopicsChats.add(chatId);
+          break;
+        }
+        // Сетевой сбой/DNS/429/5xx — не повод навсегда отключать топики для этого чата.
+        dbg(`createForumTopic transient fail attempt=${attempt} chat=${chatId}: ${desc}`);
+        if (attempt < 3) await sleep(1500 * attempt);
+      }
+      if (created?.ok) {
         threadId = created.result.message_thread_id;
         updateTopics((m) => (m[cacheKey] = threadId));
         dbg(`topic created chat=${chatId} thread=${threadId} key=${cacheKey}`);
+      } else if (noTopicsChats.has(chatId)) {
+        dbg(`createForumTopic disabled chat=${chatId}: ${created?.description}`);
+        console.error(`[tg-bridge] createForumTopic ${chatId}: ${created?.description}`);
       } else {
-        noTopicsChats.add(chatId);
-        dbg(`createForumTopic failed chat=${chatId}: ${created.description}`);
-        console.error(`[tg-bridge] createForumTopic ${chatId}: ${created.description}`);
+        dbg(
+          `createForumTopic failed chat=${chatId} (fallback to General, retry next time): ${created?.description}`
+        );
       }
     };
 
