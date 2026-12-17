@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
@@ -21,7 +22,15 @@ function dbg(...args) {
 // Настройки берутся из process.env, а если там пусто — из файла tg-bridge.env рядом с плагином.
 // TG_BOT_TOKEN=...   TG_CHAT_IDS=-100111...,-100222...
 // TG_ALLOWED_USER_IDS=111...,222... — кому разрешено запускать промты из Telegram (пусто = выключено)
+// TG_VOICE_ENABLED=1|0 — вкл/выкл приём голосовых (по умолчанию 1)
 // TG_STT_URL (полный URL Whisper-совместимого /audio/transcriptions), TG_STT_API_KEY, TG_STT_MODEL (по умолчанию whisper-1)
+// TG_STT_AUTOSTART=1|0 — сам поднимать локальный stt_server.py, если TG_STT_URL указывает на 127.0.0.1/localhost
+// STT_MODEL, STT_LANGUAGE, STT_DEVICE, STT_COMPUTE, FFMPEG_BIN, STT_PYTHON, TG_STT_SCRIPT — настройки автозапуска STT
+function boolEnv(v, def = true) {
+  if (v === undefined || v === null || String(v).trim() === "") return def;
+  return !/^(0|false|no|off)$/i.test(String(v).trim());
+}
+
 function loadConfig() {
   const fromFile = {};
   try {
@@ -47,12 +56,33 @@ function loadConfig() {
     sttUrl: env.TG_STT_URL || "",
     sttKey: env.TG_STT_API_KEY || "",
     sttModel: env.TG_STT_MODEL || "whisper-1",
+    voiceEnabled: boolEnv(env.TG_VOICE_ENABLED, true),
+    sttAutostart: boolEnv(env.TG_STT_AUTOSTART, false),
+    sttPython: env.STT_PYTHON || "python",
+    sttScript: env.TG_STT_SCRIPT || "",
+    sttServerEnv: Object.fromEntries(
+      ["STT_MODEL", "STT_LANGUAGE", "STT_DEVICE", "STT_COMPUTE", "FFMPEG_BIN", "STT_PORT"]
+        .filter((k) => env[k] !== undefined && env[k] !== "")
+        .map((k) => [k, env[k]])
+    ),
   };
 }
 
-const { token, chatIds, allowedUserIds, sttUrl, sttKey, sttModel } = loadConfig();
+const {
+  token,
+  chatIds,
+  allowedUserIds,
+  sttUrl,
+  sttKey,
+  sttModel,
+  voiceEnabled,
+  sttAutostart,
+  sttPython,
+  sttScript,
+  sttServerEnv,
+} = loadConfig();
 dbg(
-  `module loaded: token=${token ? "yes" : "no"} chats=${chatIds.join(",")} users=${allowedUserIds.join(",") || "-"}`
+  `module loaded: token=${token ? "yes" : "no"} chats=${chatIds.join(",")} users=${allowedUserIds.join(",") || "-"} voice=${voiceEnabled ? "on" : "off"} sttAutostart=${sttAutostart ? "on" : "off"}`
 );
 
 // Telegram не умеет рисовать markdown-таблицы, поэтому превращаем их в читаемые списки.
@@ -567,6 +597,106 @@ async function transcribeFile(path, mime) {
   }
 }
 
+function localSttTarget() {
+  if (!sttUrl) return null;
+  try {
+    const u = new URL(sttUrl);
+    if (!["127.0.0.1", "localhost", "::1", "[::1]"].includes(u.hostname)) return null;
+    return { base: u.origin, port: u.port || (u.protocol === "https:" ? "443" : "80") };
+  } catch {
+    return null;
+  }
+}
+
+async function sttHealthy(base) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1200);
+  try {
+    const res = await fetch(`${base}/health`, { signal: ctrl.signal });
+    const data = await res.json().catch(() => null);
+    return !!(res.ok && data?.ok);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+let sttStarting = null;
+const sttLockFile = fileURLToPath(new URL("./tg-bridge.stt.lock", import.meta.url));
+
+async function waitSttHealth(base, attempts = 160) {
+  for (let i = 0; i < attempts; i++) {
+    await sleep(500);
+    if (await sttHealthy(base)) return true;
+  }
+  return false;
+}
+
+// Автозапуск локального stt_server.py: если голосовые включены, STT на 127.0.0.1/localhost
+// и включён TG_STT_AUTOSTART, поднимаем сервер (или переиспользуем уже запущенный).
+// Lock-файл не даёт нескольким экземплярам плагина (по одному на проект) запустить несколько серверов.
+async function ensureSttServer() {
+  if (!sttAutostart) return false;
+  const target = localSttTarget();
+  if (!target) return false;
+  if (await sttHealthy(target.base)) return true;
+  if (sttStarting) return sttStarting;
+  sttStarting = (async () => {
+    let ownsLock = false;
+    try {
+      try {
+        if (Date.now() - statSync(sttLockFile).mtimeMs > 120000) {
+          try {
+            unlinkSync(sttLockFile);
+          } catch {}
+        }
+      } catch {}
+      try {
+        writeFileSync(sttLockFile, `${process.pid}-${Date.now()}`, { flag: "wx" });
+        ownsLock = true;
+      } catch {}
+
+      if (!ownsLock) {
+        // Другой экземпляр уже запускает сервер — просто ждём, когда поднимется.
+        return await waitSttHealth(target.base);
+      }
+      if (await sttHealthy(target.base)) return true;
+
+      const script =
+        sttScript || fileURLToPath(new URL("./stt_server.py", import.meta.url));
+      if (!existsSync(script)) {
+        dbg(`stt autostart: script not found: ${script}`);
+        return false;
+      }
+      const env = { ...process.env, ...sttServerEnv };
+      const child = spawn(sttPython, [script, "--port", target.port], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        env,
+      });
+      child.on("error", (e) => dbg(`stt autostart spawn error: ${e?.message || e}`));
+      child.unref();
+      dbg(`stt autostart: spawned pid=${child.pid} port=${target.port}`);
+      const ready = await waitSttHealth(target.base);
+      dbg(ready ? "stt autostart: ready" : "stt autostart: not ready after 80s");
+      return ready;
+    } catch (e) {
+      dbg(`stt autostart error: ${e?.message || e}`);
+      return false;
+    } finally {
+      if (ownsLock) {
+        try {
+          unlinkSync(sttLockFile);
+        } catch {}
+      }
+      sttStarting = null;
+    }
+  })();
+  return sttStarting;
+}
+
 const topicsFile = fileURLToPath(new URL("./tg-bridge.topics.json", import.meta.url));
 const messagesFile = fileURLToPath(new URL("./tg-bridge.messages.json", import.meta.url));
 const offsetFile = fileURLToPath(new URL("./tg-bridge.offset.json", import.meta.url));
@@ -921,6 +1051,9 @@ export default {
       ctx.location?.project?.name || basename(projectDir) || workdir.split(/[/\\]/).pop() || "";
     const projectKey = resolve(projectDir).toLowerCase();
     registerProject(projectKey, workdir);
+    if (voiceEnabled && sttUrl && sttAutostart) {
+      ensureSttServer().catch((e) => dbg(`stt autostart failed: ${e?.message || e}`));
+    }
     try {
       for (const f of readdirSync(seenDir)) {
         const p = join(seenDir, f);
@@ -1153,6 +1286,14 @@ export default {
           mime: msg.document.mime_type,
         });
       } else if (msg.voice || msg.audio) {
+        if (!voiceEnabled) {
+          await callTg("sendMessage", {
+            chat_id: chatId,
+            ...threadField,
+            text: "⚠️ Голосовые сообщения отключены (TG_VOICE_ENABLED=0).",
+          });
+          return;
+        }
         const v = msg.voice || msg.audio;
         downloads.push({
           fileId: v.file_id,
@@ -1171,6 +1312,10 @@ export default {
           text: "⚠️ Голосовые не настроены: добавь TG_STT_URL и TG_STT_API_KEY в tg-bridge.env.",
         });
         return;
+      }
+
+      if (downloads.some((d) => d.kind === "voice")) {
+        await ensureSttServer().catch((e) => dbg(`stt autostart failed: ${e?.message || e}`));
       }
 
       const incomingFiles = [];
@@ -1339,3 +1484,9 @@ export default {
     return () => controller.abort();
   },
 };
+
+// reload
+
+// reload 1797543676531
+
+// reload 1797543717442

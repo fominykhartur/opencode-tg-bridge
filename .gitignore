@@ -7,11 +7,13 @@ tg-bridge.env
 # runtime state
 tg-bridge.*.json
 tg-bridge.poller.lock
+tg-bridge.stt.lock
 tg-bridge.debug.log
 tg-bridge.seen/
 tg-bridge.inbox/
 tg-summary.*.json
 tg-summary.poller.lock
+tg-summary.stt.lock
 tg-summary.debug.log
 tg-summary.seen/
 tg-summary.inbox/

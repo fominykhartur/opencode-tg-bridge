@@ -116,6 +116,11 @@ def parse_multipart(content_type: str, body: bytes):
     return fields, files
 
 
+class ExclusiveHTTPServer(ThreadingHTTPServer):
+    # Don't let two STT servers bind the same port on Windows (SO_REUSEADDR allows it).
+    allow_reuse_address = False
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print("[stt]", fmt % args, flush=True)
@@ -167,7 +172,7 @@ def main():
         return
 
     get_model()  # load/download before accepting requests
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server = ExclusiveHTTPServer((args.host, args.port), Handler)
     print(
         f"[stt] listening http://{args.host}:{args.port}/v1/audio/transcriptions",
         flush=True,

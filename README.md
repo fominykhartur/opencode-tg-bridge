@@ -66,9 +66,14 @@ Telegram-мост для **OpenCode v2**: присылает уведомлен�
 | `TG_BOT_TOKEN` | да | Токен бота от @BotFather |
 | `TG_CHAT_IDS` | да | ID чатов/супергрупп через запятую; уведомления идут во все |
 | `TG_ALLOWED_USER_IDS` | нет | Telegram user ID, которым разрешено запускать промты (через запятую). Пусто — приём промтов выключен |
+| `TG_VOICE_ENABLED` | нет | `1` (по умолчанию) — принимать голосовые; `0` — отвечать «голосовые отключены» и не запускать STT |
 | `TG_STT_URL` | нет | Полный URL Whisper-совместимого `/audio/transcriptions` для голосовых |
 | `TG_STT_API_KEY` | нет | API-ключ STT (`Authorization: Bearer …`) |
 | `TG_STT_MODEL` | нет | Модель STT, по умолчанию `whisper-1` |
+| `TG_STT_AUTOSTART` | нет | `1` — при активации плагина автоматически поднимать локальный `stt_server.py`, если `TG_STT_URL` указывает на `127.0.0.1`/`localhost` |
+| `TG_STT_SCRIPT` | нет | Путь к `stt_server.py`, если он лежит не рядом с плагином |
+| `STT_PYTHON` | нет | Python для автозапуска, по умолчанию `python` |
+| `STT_MODEL` / `STT_LANGUAGE` / `STT_DEVICE` / `STT_COMPUTE` | нет | Настройки локального STT-сервера, передаются ему при автозапуске (`small` / `ru` / `cpu` / `int8`) |
 
 Свой Telegram ID можно узнать у [@userinfobot](https://t.me/userinfobot) или из списка администраторов группы.
 
@@ -131,13 +136,19 @@ python .\stt_server.py --port 8008
 python .\stt_server.py voice.ogg
 ```
 
-В `tg-bridge.env` укажите локальный endpoint (API-ключ не нужен):
+В `tg-bridge.env` укажите локальный endpoint (API-ключ не нужен) и включите автозапуск:
 
 ```
+TG_VOICE_ENABLED=1
 TG_STT_URL=http://127.0.0.1:8008/v1/audio/transcriptions
+TG_STT_AUTOSTART=1
+STT_MODEL=small
+STT_LANGUAGE=ru
 ```
 
-Настройки сервера: `STT_MODEL`, `STT_DEVICE` (`cpu` по умолчанию, `cuda` при установленных CUDA/cuDNN), `STT_COMPUTE` (`int8` для CPU, `float16` для GPU), `STT_LANGUAGE`, `FFMPEG_BIN`. По умолчанию CPU `int8` — голосовое 5–10 секунд распознаётся за несколько секунд.
+С `TG_STT_AUTOSTART=1` плагин при активации сам проверяет `/health` на локальном адресе и, если сервера нет, запускает `stt_server.py` (detached, без окна) с указанными `STT_*`; уже запущенный сервер переиспользуется. Lock-файл `tg-bridge.stt.lock` не даёт нескольким экземплярам плагина (по одному на проект) поднять несколько серверов. Если скрипт лежит не рядом с `index.js`, задайте `TG_STT_SCRIPT`. При `TG_VOICE_ENABLED=0` голосовые отклоняются коротким уведомлением и STT не запускается.
+
+Настройки сервера: `STT_MODEL`, `STT_DEVICE` (`cpu` по умолчанию, `cuda` при установленных CUDA/cuDNN), `STT_COMPUTE` (`int8` для CPU, `float16` для GPU), `STT_LANGUAGE`, `FFMPEG_BIN`, `STT_PYTHON`. По умолчанию CPU `int8` — голосовое 5–10 секунд распознаётся за несколько секунд.
 
 ### Что происходит с файлами
 
@@ -158,6 +169,7 @@ TG_STT_URL=http://127.0.0.1:8008/v1/audio/transcriptions
 | `tg-bridge.prompts.json` | Последний Telegram-промт сессии (реплай на промт, `⏳ Принял`, текст для сверки) |
 | `tg-bridge.offset.json` | Offset long polling Telegram |
 | `tg-bridge.poller.lock` | Lock единственного polling-экземпляра |
+| `tg-bridge.stt.lock` | Lock автозапуска локального STT-сервера |
 | `tg-bridge.seen/` | Маркеры обработанных событий (дедупликация) |
 | `tg-bridge.inbox/` | Скачанные входящие файлы |
 | `tg-bridge.debug.log` | Короткий лог событий/ошибок |
