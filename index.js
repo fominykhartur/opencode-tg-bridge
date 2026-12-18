@@ -185,6 +185,10 @@ const INFO_CARD_KEYBOARD = {
       { text: "📄 Дифф", callback_data: "diff" },
     ],
     [
+      { text: "🧠 Модель", callback_data: "model" },
+      { text: "🤖 Агент", callback_data: "agent" },
+    ],
+    [
       { text: "🧹 Compact", callback_data: "compact" },
       { text: "🧾 Лог", callback_data: "log" },
     ],
@@ -734,6 +738,7 @@ const offsetFile = fileURLToPath(new URL("./tg-bridge.offset.json", import.meta.
 const lockFile = fileURLToPath(new URL("./tg-bridge.poller.lock", import.meta.url));
 const projectsFile = fileURLToPath(new URL("./tg-bridge.projects.json", import.meta.url));
 const promptsFile = fileURLToPath(new URL("./tg-bridge.prompts.json", import.meta.url));
+const pendingFile = fileURLToPath(new URL("./tg-bridge.pending.json", import.meta.url));
 const seenDir = fileURLToPath(new URL("./tg-bridge.seen", import.meta.url));
 
 function readJson(file, fallback) {
@@ -746,6 +751,16 @@ function readJson(file, fallback) {
 
 function readTopics() {
   return readJson(topicsFile, {});
+}
+
+function updatePending(fn) {
+  const map = readJson(pendingFile, {});
+  fn(map);
+  try {
+    writeFileSync(pendingFile, JSON.stringify(map));
+  } catch (e) {
+    dbg(`pending file: ${e?.message || e}`);
+  }
 }
 
 function topicProjectDir(chatId, threadId) {
@@ -903,7 +918,9 @@ async function sendToChat(
   sessionID,
   replyToPrompt = true,
   replyToMessageId = undefined,
-  showInfo = false
+  showInfo = false,
+  customMarkup = undefined,
+  deleteAckOnSend = true
 ) {
   const cacheKey = `${chatId}|${projectKey}`;
   const run = async () => {
@@ -951,7 +968,8 @@ async function sendToChat(
       parse_mode: "HTML",
     };
     if (threadId) payload.message_thread_id = threadId;
-    if (showInfo) payload.reply_markup = INFO_KEYBOARD;
+    if (customMarkup) payload.reply_markup = customMarkup;
+    else if (showInfo) payload.reply_markup = INFO_KEYBOARD;
     if (replyToMessageId) {
       payload.reply_parameters = {
         message_id: replyToMessageId,
@@ -985,7 +1003,7 @@ async function sendToChat(
     }
     saveMessage(chatId, res.result?.message_id, sessionID);
     dbg(`sent chat=${chatId} thread=${threadId} msg=${res.result?.message_id || "-"}`);
-    await deleteAck(chatId, sessionID);
+    if (deleteAckOnSend) await deleteAck(chatId, sessionID);
     return res.result?.message_id;
   };
 
@@ -1005,7 +1023,8 @@ async function sendTg(
   topicName,
   sessionID,
   replyToPrompt = true,
-  showInfo = false
+  showInfo = false,
+  customMarkup = undefined
 ) {
   await Promise.all(
     chatIds.map((chatId) =>
@@ -1017,10 +1036,33 @@ async function sendTg(
         sessionID,
         replyToPrompt,
         undefined,
-        showInfo
+        showInfo,
+        customMarkup
       )
     )
   );
+}
+
+// Отправляет карточку с произвольной inline-клавиатурой во все чаты; возвращает [chatId, messageId].
+async function sendTgCard(text, projectKey, topicName, sessionID, keyboard) {
+  const pairs = await Promise.all(
+    chatIds.map(async (chatId) => [
+      chatId,
+      await sendToChat(
+        chatId,
+        projectKey,
+        topicName,
+        text,
+        sessionID,
+        true,
+        undefined,
+        false,
+        keyboard,
+        false
+      ),
+    ])
+  );
+  return pairs.filter(([, id]) => id);
 }
 
 async function sendTgParts(parts, projectKey, topicName, sessionID, anchorIds) {
@@ -1130,6 +1172,233 @@ export default {
     const sameDir = (dir) =>
       !dir || resolve(dir).toLowerCase() === resolve(workdir).toLowerCase();
 
+    const fetchSession = async (sessionID) => {
+      try {
+        const r = await ctx.session.get({ sessionID });
+        return r?.data || r;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const editCardMsg = async (chatId, messageId, text, keyboard) => {
+      const r = await callTg("editMessageText", {
+        chat_id: chatId,
+        message_id: messageId,
+        text: text.slice(0, 4000),
+        parse_mode: "HTML",
+        reply_markup: keyboard || { inline_keyboard: [] },
+      });
+      if (!r.ok) dbg(`edit card failed chat=${chatId} msg=${messageId}: ${r.description}`);
+      return r;
+    };
+
+    const PERM_LABELS = {
+      once: "✅ Разрешено (один раз)",
+      always: "✅ Разрешено всегда",
+      reject: "❌ Отклонено",
+    };
+
+    const markPermissionCards = async (requestID, label) => {
+      const p = readJson(pendingFile, {});
+      const entry = p.perm?.[requestID];
+      if (entry?.cards?.length) {
+        for (const c of entry.cards) {
+          await editCardMsg(c.chat, c.messageId, `${c.text}\n\n${label}`, { inline_keyboard: [] });
+        }
+      }
+      updatePending((map) => {
+        if (map.perm) delete map.perm[requestID];
+        if (map.permTokens) {
+          for (const [tok, val] of Object.entries(map.permTokens)) {
+            const rid = typeof val === "string" ? val : val?.requestID;
+            if (rid === requestID) delete map.permTokens[tok];
+          }
+        }
+      });
+    };
+
+    const onPermissionAsked = async (event) => {
+      const req = event.data;
+      if (!req?.id || !req?.sessionID) return;
+      const info = await fetchSession(req.sessionID);
+      if (!sameDir(event.location?.directory || info?.location?.directory)) return;
+      if (info?.parentID) return;
+      const eventKey = event.id || `${event.type}|${req.id}`;
+      if (eventKey && !claimEvent(eventKey)) return;
+      if (readJson(pendingFile, {}).perm?.[req.id]) return;
+
+      const token = Math.random().toString(36).slice(2, 10);
+      const lines = ["🔐 <b>Нужно разрешение</b>", `📁 Проект: <b>${esc(projectName)}</b>`];
+      if (req.message) lines.push(`💬 ${esc(cleanMd(req.message, 400))}`);
+      lines.push(`⚙️ Действие: <code>${esc(String(req.action || "?"))}</code>`);
+      const resources = Array.isArray(req.resources) ? req.resources : [];
+      if (resources.length) {
+        lines.push(resources.slice(0, 6).map((r) => `📎 <code>${esc(String(r).slice(0, 240))}</code>`).join("\n"));
+        if (resources.length > 6) lines.push(`… ещё ${resources.length - 6}`);
+      }
+      const cardText = lines.join("\n").slice(0, 4000);
+      const keyboard = {
+        inline_keyboard: [
+          [
+            { text: "✅ Разрешить", callback_data: `p:once:${token}` },
+            { text: "🔁 Всегда", callback_data: `p:always:${token}` },
+          ],
+          [{ text: "❌ Отклонить", callback_data: `p:reject:${token}` }],
+        ],
+      };
+      const cards = await sendTgCard(cardText, projectKey, projectName, req.sessionID, keyboard);
+      updatePending((map) => {
+        map.perm = map.perm || {};
+        map.permTokens = map.permTokens || {};
+        map.permTokens[token] = req.id;
+        map.perm[req.id] = {
+          sessionID: req.sessionID,
+          cards: cards.map(([chat, messageId]) => ({ chat, messageId, text: cardText })),
+        };
+      });
+      dbg(`permission asked id=${req.id} session=${req.sessionID} cards=${cards.length} action=${req.action}`);
+    };
+
+    const onPermissionReplied = async (event) => {
+      const d = event.data || {};
+      if (!d.requestID) return;
+      const eventKey = event.id || `${event.type}|${d.requestID}`;
+      if (eventKey && !claimEvent(eventKey)) return;
+      if (!readJson(pendingFile, {}).perm?.[d.requestID]) return;
+      const label = PERM_LABELS[d.reply] || `✅ Ответ: ${esc(String(d.reply || ""))}`;
+      await markPermissionCards(d.requestID, label);
+      dbg(`permission replied id=${d.requestID} reply=${d.reply}`);
+    };
+
+    const formCardsComplete = async (formID, label) => {
+      const p = readJson(pendingFile, {});
+      const entry = p.forms?.[formID];
+      if (entry?.cards?.length) {
+        for (const c of entry.cards) {
+          await editCardMsg(c.chat, c.messageId, `${c.text}\n\n${label}`, { inline_keyboard: [] });
+        }
+      }
+      updatePending((map) => {
+        if (map.forms) delete map.forms[formID];
+        if (map.formTokens) {
+          for (const [tok, val] of Object.entries(map.formTokens)) {
+            if (val?.formID === formID) delete map.formTokens[tok];
+          }
+        }
+        if (map.formText) {
+          for (const [k, val] of Object.entries(map.formText)) {
+            if (val?.formID === formID) delete map.formText[k];
+          }
+        }
+      });
+    };
+
+    const onFormCreated = async (event) => {
+      const form = event.data?.form;
+      if (!form?.id || !form?.sessionID) return;
+      const sessionID = form.sessionID;
+      const info = await fetchSession(sessionID);
+      if (!sameDir(event.location?.directory || info?.location?.directory)) return;
+      if (info?.parentID) return;
+      const eventKey = event.id || `${event.type}|${form.id}`;
+      if (eventKey && !claimEvent(eventKey)) return;
+      if (readJson(pendingFile, {}).forms?.[form.id]) return;
+
+      const fields = (form.fields || []).filter((f) => f && f.hidden !== true);
+      const field = fields[0];
+      const titleText = esc(cleanMd(form.title || "Вопрос", 300));
+
+      if (fields.length !== 1 || !field) {
+        const text = `❓ <b>${titleText}</b>\n\nФорма с несколькими/неподдерживаемыми полями — ответьте в OpenCode (TUI).`;
+        await sendTgCard(text, projectKey, projectName, sessionID, { inline_keyboard: [] });
+        dbg(`form unsupported id=${form.id} fields=${fields.length}`);
+        return;
+      }
+
+      const opts = Array.isArray(field.options) ? field.options : [];
+      const isBool = field.type === "boolean";
+      const isChoice = (field.type === "string" || field.type === "multiselect") && opts.length > 0;
+      const fieldTitle = field.title || field.description || field.key;
+      const baseLines = [`❓ <b>${titleText}</b>`];
+      if (fieldTitle) baseLines.push(`<b>${esc(cleanMd(fieldTitle, 250))}</b>`);
+      if (field.description) baseLines.push(esc(cleanMd(field.description, 400)));
+
+      if (isChoice || isBool) {
+        const choices = isBool
+          ? [{ label: "Да", value: true }, { label: "Нет", value: false }]
+          : opts.map((o) => ({ label: o.label || String(o.value), value: o.value }));
+        const keyboard = { inline_keyboard: [] };
+        const tokens = [];
+        for (const choice of choices.slice(0, 12)) {
+          const tok = Math.random().toString(36).slice(2, 10);
+          tokens.push([tok, choice]);
+          keyboard.inline_keyboard.push([
+            { text: String(choice.label).slice(0, 50), callback_data: `f:${tok}` },
+          ]);
+        }
+        const lines = baseLines.slice();
+        if (field.type === "multiselect") {
+          lines.push("<i>(множественный выбор — выберите один из вариантов)</i>");
+        }
+        const cardText = lines.join("\n").slice(0, 4000);
+        const sent = await sendTgCard(cardText, projectKey, projectName, sessionID, keyboard);
+        updatePending((map) => {
+          map.forms = map.forms || {};
+          map.formTokens = map.formTokens || {};
+          map.forms[form.id] = {
+            sessionID,
+            cards: sent.map(([chat, messageId]) => ({ chat, messageId, text: cardText })),
+          };
+          for (const [tok, choice] of tokens) {
+            map.formTokens[tok] = {
+              formID: form.id,
+              sessionID,
+              key: field.key,
+              value: choice.value,
+              label: choice.label,
+            };
+          }
+        });
+        dbg(`form asked id=${form.id} type=${field.type} options=${choices.length}`);
+        return;
+      }
+
+      const lines = baseLines.slice();
+      lines.push("", "✍️ Напишите ответ следующим сообщением в этот топик.");
+      const cardText = lines.join("\n").slice(0, 4000);
+      const sent = await sendTgCard(cardText, projectKey, projectName, sessionID, { inline_keyboard: [] });
+      updatePending((map) => {
+        map.forms = map.forms || {};
+        map.formText = map.formText || {};
+        map.forms[form.id] = {
+          sessionID,
+          cards: sent.map(([chat, messageId]) => ({ chat, messageId, text: cardText })),
+        };
+        for (const [chatId] of sent) {
+          const threadId = readTopics()[`${chatId}|${projectKey}`];
+          map.formText[`${chatId}|${threadId || 0}`] = {
+            formID: form.id,
+            sessionID,
+            key: field.key,
+          };
+        }
+      });
+      dbg(`form text asked id=${form.id} field=${field.key} cards=${sent.length}`);
+    };
+
+    const onFormSettled = async (event) => {
+      const d = event.data || {};
+      const formID = d.id || d.formID;
+      if (!formID) return;
+      const eventKey = event.id || `${event.type}|${formID}`;
+      if (eventKey && !claimEvent(eventKey)) return;
+      if (!readJson(pendingFile, {}).forms?.[formID]) return;
+      const label = event.type === "form.cancelled" ? "✖️ Форма отменена" : "✅ Ответ получен";
+      await formCardsComplete(formID, label);
+      dbg(`form ${event.type} id=${formID}`);
+    };
+
     const controller = new AbortController();
 
     // Запускаем фоновую подписку на события сервера OpenCode v2
@@ -1141,9 +1410,32 @@ export default {
             "session.execution.succeeded",
             "session.execution.failed",
             "session.execution.interrupted",
+            "permission.asked",
+            "permission.replied",
+            "form.created",
+            "form.replied",
+            "form.cancelled",
           ],
         });
         for await (const event of stream) {
+          if (
+            event.type === "permission.asked" ||
+            event.type === "permission.replied" ||
+            event.type === "form.created" ||
+            event.type === "form.replied" ||
+            event.type === "form.cancelled"
+          ) {
+            try {
+              if (event.type === "permission.asked") await onPermissionAsked(event);
+              else if (event.type === "permission.replied") await onPermissionReplied(event);
+              else if (event.type === "form.created") await onFormCreated(event);
+              else await onFormSettled(event);
+            } catch (e) {
+              dbg(`event ${event.type} error: ${e?.message || e}`);
+              console.error(`[tg-bridge] ${event.type}: ${e?.message || e}`);
+            }
+            continue;
+          }
           if (
             event.type !== "session.execution.succeeded" &&
             event.type !== "session.execution.failed" &&
@@ -1484,6 +1776,236 @@ export default {
         return;
       }
 
+      if (
+        data === "model" ||
+        data === "agent" ||
+        data.startsWith("modp:") ||
+        data.startsWith("modsel:") ||
+        data.startsWith("modvar:") ||
+        data.startsWith("ag:")
+      ) {
+        const sessionID = readJson(messagesFile, {})[`${chatId}|${messageId}`];
+        if (!sessionID) {
+          await answer("Сессия не найдена (сообщение старое?)");
+          return;
+        }
+        const info = await getSessionInfo(sessionID);
+        const editCard = async (text, keyboard) =>
+          callTg("editMessageText", {
+            chat_id: chatId,
+            message_id: messageId,
+            text: text.slice(0, 4000),
+            parse_mode: "HTML",
+            reply_markup: keyboard,
+          });
+        const restoreInfo = async () => {
+          const card = await buildInfoCard(sessionID, chatId, threadId);
+          await editCard(card.text, INFO_CARD_KEYBOARD);
+        };
+        const applyModelSwitch = async (model, variant) => {
+          const ref = { providerID: model.providerID, id: model.id };
+          if (variant) ref.variant = variant;
+          try {
+            await ctx.session.switchModel({ sessionID, model: ref });
+          } catch (e) {
+            dbg(`switch model error session=${sessionID}: ${e?.message || e}`);
+            await answer("Не удалось переключить модель");
+            return;
+          }
+          dbg(
+            `switch model=${model.providerID}/${model.id}${variant ? "#" + variant : ""} session=${sessionID}`
+          );
+          await restoreInfo();
+          await answer(`Модель: ${(model.name || model.id).slice(0, 180)}`);
+        };
+        const loadModels = async () => {
+          try {
+            const r = await ctx.model.list();
+            const arr = Array.isArray(r) ? r : r?.data || [];
+            return arr
+              .filter((m) => m?.id && m?.providerID)
+              .slice()
+              .sort((a, b) =>
+                `${a.providerID}/${a.name || a.id}`.localeCompare(
+                  `${b.providerID}/${b.name || b.id}`
+                )
+              );
+          } catch (e) {
+            dbg(`model list error: ${e?.message || e}`);
+            return [];
+          }
+        };
+
+        if (data === "model") {
+          const models = await loadModels();
+          if (!models.length) {
+            await answer("Список моделей недоступен");
+            return;
+          }
+          const providers = [...new Set(models.map((m) => m.providerID))].sort();
+          const cur = info?.model;
+          const rows = providers.map((p, i) => [
+            {
+              text: `${cur?.providerID === p ? "✅ " : ""}${p}`,
+              callback_data: `modp:${i}:0`,
+            },
+          ]);
+          rows.push([{ text: "⬅️ Назад", callback_data: "info_refresh" }]);
+          const curText = cur ? `${cur.providerID}/${cur.id}${cur.variant ? "#" + cur.variant : ""}` : "—";
+          await editCard(
+            `🧠 <b>Модель</b>\nСейчас: <code>${esc(curText)}</code>\n\nВыберите провайдера:`,
+            { inline_keyboard: rows }
+          );
+          await answer();
+          return;
+        }
+
+        if (data.startsWith("modp:")) {
+          const [, pIdxRaw, pageRaw] = data.split(":");
+          const models = await loadModels();
+          const providers = [...new Set(models.map((m) => m.providerID))].sort();
+          const provider = providers[Number(pIdxRaw)];
+          if (!provider) {
+            await answer("Список моделей обновился, откройте заново");
+            return;
+          }
+          const items = models
+            .map((m, idx) => ({ m, idx }))
+            .filter((x) => x.m.providerID === provider);
+          const PAGE = 8;
+          const pages = Math.max(1, Math.ceil(items.length / PAGE));
+          const page = Math.max(0, Math.min(pages - 1, Number(pageRaw) || 0));
+          const slice = items.slice(page * PAGE, page * PAGE + PAGE);
+          const cur = info?.model;
+          const rows = [];
+          for (let i = 0; i < slice.length; i += 2) {
+            const row = [];
+            for (const x of slice.slice(i, i + 2)) {
+              const selected =
+                cur?.providerID === x.m.providerID && cur?.id === x.m.id ? "✅ " : "";
+              const name = (x.m.name || x.m.id).slice(0, 28);
+              row.push({
+                text: `${selected}${name}`,
+                callback_data: `modsel:${x.idx}`,
+              });
+            }
+            rows.push(row);
+          }
+          const nav = [];
+          if (page > 0) nav.push({ text: "◀️", callback_data: `modp:${pIdxRaw}:${page - 1}` });
+          if (page < pages - 1) nav.push({ text: "▶️", callback_data: `modp:${pIdxRaw}:${page + 1}` });
+          if (nav.length) rows.push(nav);
+          rows.push([{ text: "⬅️ Провайдеры", callback_data: "model" }]);
+          await editCard(
+            `🧠 <b>Модель · ${esc(provider)}</b> (${page + 1}/${pages})\nВыберите модель:`,
+            { inline_keyboard: rows }
+          );
+          await answer();
+          return;
+        }
+
+        if (data.startsWith("modsel:")) {
+          const idx = Number(data.split(":")[1]);
+          const models = await loadModels();
+          const model = models[idx];
+          if (!model) {
+            await answer("Список моделей обновился, откройте заново");
+            return;
+          }
+          const variants = Array.isArray(model.variants) ? model.variants : [];
+          if (variants.length) {
+            const rows = [[{ text: "default", callback_data: `modvar:${idx}:0` }]];
+            for (let i = 0; i < variants.length; i++) {
+              rows.push([
+                { text: variants[i].id, callback_data: `modvar:${idx}:${i + 1}` },
+              ]);
+            }
+            const providers = [...new Set(models.map((m) => m.providerID))].sort();
+            const pIdx = providers.indexOf(model.providerID);
+            rows.push([{ text: "⬅️ Назад", callback_data: `modp:${pIdx}:0` }]);
+            await editCard(
+              `🧠 <b>${esc(model.name || model.id)}</b>\nВыберите вариант:`,
+              { inline_keyboard: rows }
+            );
+            await answer();
+            return;
+          }
+          await applyModelSwitch(model, undefined);
+          return;
+        }
+
+        if (data.startsWith("modvar:")) {
+          const [, idxRaw, vRaw] = data.split(":");
+          const idx = Number(idxRaw);
+          const models = await loadModels();
+          const model = models[idx];
+          if (!model) {
+            await answer("Список моделей обновился, откройте заново");
+            return;
+          }
+          const vIdx = Number(vRaw) || 0;
+          const variant = vIdx > 0 ? model.variants?.[vIdx - 1]?.id : undefined;
+          await applyModelSwitch(model, variant);
+          return;
+        }
+
+        if (data === "agent") {
+          let agents = [];
+          try {
+            const r = await ctx.agent.list();
+            agents = (Array.isArray(r) ? r : r?.data || []).filter(
+              (a) => a?.id && a.hidden !== true
+            );
+          } catch (e) {
+            dbg(`agent list error: ${e?.message || e}`);
+          }
+          if (!agents.length) {
+            await answer("Список агентов недоступен");
+            return;
+          }
+          const cur = info?.agent;
+          const rows = agents.map((a, i) => [
+            {
+              text: `${cur === a.id ? "✅ " : ""}${a.name || a.id}${a.mode === "subagent" ? " (sub)" : ""}`,
+              callback_data: `ag:${i}`,
+            },
+          ]);
+          rows.push([{ text: "⬅️ Назад", callback_data: "info_refresh" }]);
+          await editCard(
+            `🤖 <b>Агент</b>\nСейчас: <code>${esc(String(cur || "—"))}</code>\n\nВыберите агента:`,
+            { inline_keyboard: rows }
+          );
+          await answer();
+          return;
+        }
+
+        if (data.startsWith("ag:")) {
+          const idx = Number(data.split(":")[1]);
+          let agents = [];
+          try {
+            const r = await ctx.agent.list();
+            agents = (Array.isArray(r) ? r : r?.data || []).filter(
+              (a) => a?.id && a.hidden !== true
+            );
+          } catch {}
+          const agent = agents[idx];
+          if (!agent) {
+            await answer("Список агентов обновился, откройте заново");
+            return;
+          }
+          try {
+            await ctx.session.switchAgent({ sessionID, agent: agent.id });
+            dbg(`switch agent=${agent.id} session=${sessionID}`);
+            await restoreInfo();
+            await answer(`Агент: ${agent.name || agent.id}`);
+          } catch (e) {
+            dbg(`switch agent error: ${e?.message || e}`);
+            await answer("Не удалось переключить агента");
+          }
+          return;
+        }
+      }
+
       if (data === "diff") {
         const sessionID = readJson(messagesFile, {})[`${chatId}|${messageId}`];
         const info = sessionID ? await getSessionInfo(sessionID) : undefined;
@@ -1593,6 +2115,58 @@ export default {
           },
         });
         await answer(res.ok ? "Лог отправлен" : "Не удалось отправить лог");
+        return;
+      }
+
+      if (data.startsWith("p:")) {
+        const [, action, token] = data.split(":");
+        const p = readJson(pendingFile, {});
+        const requestID = p.permTokens?.[token];
+        const entry = requestID ? p.perm?.[requestID] : undefined;
+        if (!requestID || !entry?.sessionID) {
+          await answer("Запрос уже неактуален");
+          return;
+        }
+        const decision = action === "once" ? "once" : action === "always" ? "always" : "reject";
+        const label = PERM_LABELS[decision];
+        try {
+          await ctx.permission.reply({ sessionID: entry.sessionID, requestID, decision });
+        } catch (e) {
+          dbg(`permission reply error id=${requestID}: ${e?.message || e}`);
+          await markPermissionCards(requestID, "⌛ Запрос уже неактуален");
+          await answer("Запрос уже неактуален");
+          return;
+        }
+        dbg(`permission reply id=${requestID} decision=${decision}`);
+        await markPermissionCards(requestID, label);
+        await answer(label.replace(/^[^\s]+\s*/, ""));
+        return;
+      }
+
+      if (data.startsWith("f:")) {
+        const token = data.slice(2);
+        const p = readJson(pendingFile, {});
+        const entry = p.formTokens?.[token];
+        if (!entry?.formID) {
+          await answer("Вопрос уже неактуален");
+          return;
+        }
+        try {
+          await ctx.session.form.reply({
+            sessionID: entry.sessionID,
+            formID: entry.formID,
+            answer: { [entry.key]: entry.value },
+          });
+        } catch (e) {
+          dbg(`form reply error id=${entry.formID}: ${e?.message || e}`);
+          await answer("Не удалось ответить (форма неактуальна?)");
+          return;
+        }
+        dbg(
+          `form reply id=${entry.formID} key=${entry.key} value=${JSON.stringify(entry.value)}`
+        );
+        await formCardsComplete(entry.formID, `✅ Ответ: ${esc(String(entry.label))}`);
+        await answer("Ответ отправлен");
         return;
       }
 
@@ -1731,6 +2305,41 @@ export default {
       }
 
       if (!text && downloads.length === 0) return;
+
+      // Если агент ждёт свободный текстовый ответ на форму — это сообщение и есть ответ.
+      if (text && downloads.length === 0) {
+        const pendingKey = `${chatId}|${threadId || 0}`;
+        const pendingText = readJson(pendingFile, {}).formText?.[pendingKey];
+        if (pendingText?.formID) {
+          try {
+            await ctx.session.form.reply({
+              sessionID: pendingText.sessionID,
+              formID: pendingText.formID,
+              answer: { [pendingText.key]: text },
+            });
+            updatePending((map) => {
+              if (map.formText) delete map.formText[pendingKey];
+            });
+            await callTg("sendMessage", {
+              chat_id: chatId,
+              ...threadField,
+              text: "✅ Ответ отправлен",
+            });
+            dbg(`form text reply id=${pendingText.formID} key=${pendingText.key}`);
+          } catch (e) {
+            dbg(`form text reply error id=${pendingText.formID}: ${e?.message || e}`);
+            updatePending((map) => {
+              if (map.formText) delete map.formText[pendingKey];
+            });
+            await callTg("sendMessage", {
+              chat_id: chatId,
+              ...threadField,
+              text: `⚠️ Не удалось отправить ответ: ${e?.message || e}`,
+            });
+          }
+          return;
+        }
+      }
 
       if (downloads.some((d) => d.kind === "voice") && !sttUrl) {
         await callTg("sendMessage", {
