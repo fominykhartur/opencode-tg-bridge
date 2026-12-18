@@ -171,6 +171,11 @@ function fmtNum(n) {
   return String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
 }
 
+function formatModelRef(model) {
+  if (!model?.providerID || !model?.id) return "";
+  return `${model.providerID}/${model.id}${model.variant ? "#" + model.variant : ""}`;
+}
+
 const INFO_KEYBOARD = {
   inline_keyboard: [
     [
@@ -1578,6 +1583,7 @@ export default {
             let outFiles = [];
             let lastUserText = "";
             let requestImages = [];
+            let modelUsed = "";
 
             try {
               const res = await ctx.session.context({ sessionID });
@@ -1595,6 +1601,7 @@ export default {
                   (!start || !m?.time?.created || m.time.created >= start)
               );
               const lastMsg = assistantMsgs.at(-1);
+              modelUsed = formatModelRef(lastMsg?.model) || formatModelRef(info?.model);
               const end =
                 lastMsg?.time?.completed ||
                 lastMsg?.time?.created ||
@@ -1626,7 +1633,7 @@ export default {
             );
             if (origin && !fromTelegram) clearPromptOrigin(sessionID);
 
-            const head = `🟢 <b>${esc(title)}</b>${duration ? ` — ${duration}` : ""}`;
+            const head = `🟢 <b>${esc(title)}</b>${duration ? ` — ${duration}` : ""}${modelUsed ? `\n🧠 <code>${esc(modelUsed)}</code>` : ""}`;
             const requestBlock =
               !fromTelegram && lastUserText ? makeRequestBlock(lastUserText) : "";
             const top = requestBlock ? `${head}\n\n${requestBlock}` : head;
@@ -2314,11 +2321,12 @@ export default {
           await answer("Сессия недоступна");
           return;
         }
+        const contModel = formatModelRef(sInfo?.model);
         const ack = await callTg("sendMessage", {
           chat_id: chatId,
           ...threadField,
           parse_mode: "HTML",
-          text: "⏳ <b>Продолжаю…</b>",
+          text: `⏳ <b>Продолжаю…</b>${contModel ? `\n🧠 <code>${esc(contModel)}</code>` : ""}`,
           reply_markup: STOP_KEYBOARD,
           reply_parameters: {
             message_id: messageId,
@@ -2485,6 +2493,7 @@ export default {
       if (!text && incomingFiles.length) text = "Посмотри вложение.";
 
       let sessionID;
+      let createdModel = "";
 
       const replyId = msg.reply_to_message?.message_id;
       if (replyId) {
@@ -2525,6 +2534,7 @@ export default {
           });
           const info = created?.data || created;
           sessionID = info?.id;
+          createdModel = formatModelRef(info?.model);
         } catch (e) {
           dbg(`create session error: ${e?.message || e}`);
         }
@@ -2539,12 +2549,19 @@ export default {
       }
 
       savePromptOrigin(sessionID, chatId, msg.message_id, text);
+      let ackModel = createdModel;
+      if (!ackModel) {
+        try {
+          const r = await ctx.session.get({ sessionID });
+          ackModel = formatModelRef((r?.data || r)?.model);
+        } catch {}
+      }
       const ack = await callTg("sendMessage", {
         chat_id: chatId,
         ...threadField,
         parse_mode: "HTML",
         reply_markup: STOP_KEYBOARD,
-        text: `⏳ <b>Принял:</b> ${esc(text.replace(/\s+/g, " ").slice(0, 200))}${incomingFiles.length ? ` (+${incomingFiles.length} 📎)` : ""}`,
+        text: `⏳ <b>Принял:</b> ${esc(text.replace(/\s+/g, " ").slice(0, 200))}${incomingFiles.length ? ` (+${incomingFiles.length} 📎)` : ""}${ackModel ? `\n🧠 <code>${esc(ackModel)}</code>` : ""}`,
       });
       if (ack.ok) {
         saveMessage(chatId, ack.result?.message_id, sessionID);
