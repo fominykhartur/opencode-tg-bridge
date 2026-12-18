@@ -178,8 +178,18 @@ const INFO_KEYBOARD = {
     ],
   ],
 };
-const CLOSE_KEYBOARD = {
-  inline_keyboard: [[{ text: "🗑 Скрыть", callback_data: "close" }]],
+const INFO_CARD_KEYBOARD = {
+  inline_keyboard: [
+    [
+      { text: "🔄 Обновить", callback_data: "info_refresh" },
+      { text: "📄 Дифф", callback_data: "diff" },
+    ],
+    [
+      { text: "🧹 Compact", callback_data: "compact" },
+      { text: "🧾 Лог", callback_data: "log" },
+    ],
+    [{ text: "🗑 Скрыть", callback_data: "close" }],
+  ],
 };
 const STOP_KEYBOARD = {
   inline_keyboard: [[{ text: "⏹ Остановить", callback_data: "stop" }]],
@@ -435,7 +445,9 @@ async function callTgFile(method, fields, fieldName, filePath) {
   try {
     const form = new FormData();
     for (const [k, v] of Object.entries(fields)) {
-      if (v !== undefined && v !== null) form.append(k, String(v));
+      if (v !== undefined && v !== null) {
+        form.append(k, typeof v === "object" ? JSON.stringify(v) : String(v));
+      }
     }
     const name = basename(filePath);
     form.append(fieldName, new Blob([readFileSync(filePath)], { type: mimeByExt(name) }), name);
@@ -734,6 +746,17 @@ function readJson(file, fallback) {
 
 function readTopics() {
   return readJson(topicsFile, {});
+}
+
+function topicProjectDir(chatId, threadId) {
+  for (const [k, v] of Object.entries(readTopics())) {
+    const sep = k.indexOf("|");
+    if (sep > 0 && k.slice(0, sep) === chatId && v === threadId) {
+      const key = k.slice(sep + 1);
+      return readJson(projectsFile, {})[key] || key;
+    }
+  }
+  return "";
 }
 
 // Реальный (не lowercased) путь проекта, чтобы сессии из Telegram создавались
@@ -1301,7 +1324,98 @@ export default {
       }
     })();
 
-    // Нажатия inline-кнопок под отчётами: «ℹ️ Инфо» — карточка с техадмином, «🗑 Скрыть» — удалить её.
+    // Нажатия inline-кнопок: ℹ️ Инфо, ▶️ Продолжить, ⏹ Остановить, дифф/compact/лог.
+    const getSessionInfo = async (sessionID) => {
+      try {
+        const r = await ctx.session.get({ sessionID });
+        return r?.data || r;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const buildInfoCard = async (sessionID, chatId, threadId) => {
+      let info;
+      let lastAssistant;
+      if (sessionID) {
+        try {
+          info = await getSessionInfo(sessionID);
+          const cr = await ctx.session.context({ sessionID });
+          const list = cr?.data || cr || [];
+          lastAssistant = list.filter((m) => m?.type === "assistant").at(-1);
+        } catch (e) {
+          dbg(`info lookup error: ${e?.message || e}`);
+        }
+      }
+
+      let projectDir = info?.location?.directory || "";
+      if (!projectDir) projectDir = topicProjectDir(chatId, threadId);
+
+      const model = info?.model || lastAssistant?.model;
+      const modelText = model
+        ? `${model.providerID || "?"}/${model.id || "?"}${model.variant ? "#" + model.variant : ""}`
+        : "—";
+      const agent = info?.agent || lastAssistant?.agent || "—";
+      const tokens = info?.tokens || lastAssistant?.tokens;
+      const cost = info?.cost ?? lastAssistant?.cost;
+
+      const lines = ["⚙️ <b>Техническая информация</b>"];
+      const projectName = projectDir ? basename(projectDir) : "—";
+      lines.push(
+        `📁 Проект: <b>${esc(projectName)}</b>${projectDir ? ` (<code>${esc(projectDir)}</code>)` : ""}${threadId ? ` · топик ${threadId}` : ""}`
+      );
+      if (projectDir) {
+        try {
+          const branch = execSync("git rev-parse --abbrev-ref HEAD", {
+            cwd: projectDir,
+            stdio: ["ignore", "pipe", "ignore"],
+          })
+            .toString()
+            .trim();
+          const changes = execSync("git status --short", {
+            cwd: projectDir,
+            stdio: ["ignore", "pipe", "ignore"],
+          })
+            .toString()
+            .trim();
+          const count = changes ? changes.split("\n").length : 0;
+          lines.push(`🌿 Ветка: <code>${esc(branch)}</code> · изменений: ${count}`);
+        } catch {}
+      }
+      lines.push(`🧠 Модель: <code>${esc(modelText)}</code>`);
+      lines.push(`🤖 Агент: <code>${esc(String(agent))}</code>`);
+      if (tokens) {
+        const tk = [`${fmtNum(tokens.input)} → ${fmtNum(tokens.output)}`];
+        if (tokens.cache?.read) tk.push(`кэш ${fmtNum(tokens.cache.read)}`);
+        lines.push(`🧮 Токены: ${tk.join(" · ")}`);
+      }
+      if (Number.isFinite(cost)) lines.push(`💰 Стоимость: $${cost.toFixed(4)}`);
+      if (sessionID) lines.push(`🆔 Сессия: <code>${esc(sessionID)}</code>`);
+      if (info?.title) {
+        lines.push(`🏷 Название: ${esc(cleanMd(info.title, 100, true))}`);
+      }
+
+      let sttLine;
+      if (!voiceEnabled) sttLine = "выкл (TG_VOICE_ENABLED=0)";
+      else if (!sttUrl) sttLine = "не настроен";
+      else {
+        const target = localSttTarget();
+        if (target) {
+          const up = await sttHealthy(target.base);
+          sttLine = `вкл · локальный (${up ? "на связи" : "не отвечает"})`;
+        } else {
+          let host = sttUrl;
+          try {
+            host = new URL(sttUrl).host;
+          } catch {}
+          sttLine = `вкл · внешний (${esc(host)})`;
+        }
+      }
+      lines.push(`🎤 Голос: ${sttLine}`);
+
+      return { text: lines.join("\n").slice(0, 4000), projectDir };
+    };
+
     const handleCallback = async (cq) => {
       const cqId = cq?.id;
       const chatId = String(cq?.message?.chat?.id ?? "");
@@ -1334,109 +1448,151 @@ export default {
 
       if (data === "info") {
         const sessionID = readJson(messagesFile, {})[`${chatId}|${messageId}`];
-        let info;
-        let lastAssistant;
-        if (sessionID) {
-          try {
-            const r = await ctx.session.get({ sessionID });
-            info = r?.data || r;
-            const cr = await ctx.session.context({ sessionID });
-            const list = cr?.data || cr || [];
-            lastAssistant = list.filter((m) => m?.type === "assistant").at(-1);
-          } catch (e) {
-            dbg(`info lookup error: ${e?.message || e}`);
-          }
-        }
-
-        let projectDir = info?.location?.directory || "";
-        if (!projectDir) {
-          for (const [k, v] of Object.entries(readTopics())) {
-            const sep = k.indexOf("|");
-            if (sep > 0 && k.slice(0, sep) === chatId && v === threadId) {
-              const key = k.slice(sep + 1);
-              projectDir = readJson(projectsFile, {})[key] || key;
-              break;
-            }
-          }
-        }
-
-        const model = info?.model || lastAssistant?.model;
-        const modelText = model
-          ? `${model.providerID || "?"}/${model.id || "?"}${model.variant ? "#" + model.variant : ""}`
-          : "—";
-        const agent = info?.agent || lastAssistant?.agent || "—";
-        const tokens = info?.tokens || lastAssistant?.tokens;
-        const cost = info?.cost ?? lastAssistant?.cost;
-
-        const lines = ["⚙️ <b>Техническая информация</b>"];
-        const projectName = projectDir ? basename(projectDir) : "—";
-        lines.push(
-          `📁 Проект: <b>${esc(projectName)}</b>${projectDir ? ` (<code>${esc(projectDir)}</code>)` : ""}${threadId ? ` · топик ${threadId}` : ""}`
-        );
-        if (projectDir) {
-          try {
-            const branch = execSync("git rev-parse --abbrev-ref HEAD", {
-              cwd: projectDir,
-              stdio: ["ignore", "pipe", "ignore"],
-            })
-              .toString()
-              .trim();
-            const changes = execSync("git status --short", {
-              cwd: projectDir,
-              stdio: ["ignore", "pipe", "ignore"],
-            })
-              .toString()
-              .trim();
-            const count = changes ? changes.split("\n").length : 0;
-            lines.push(`🌿 Ветка: <code>${esc(branch)}</code> · изменений: ${count}`);
-          } catch {}
-        }
-        lines.push(`🧠 Модель: <code>${esc(modelText)}</code>`);
-        lines.push(`🤖 Агент: <code>${esc(String(agent))}</code>`);
-        if (tokens) {
-          const tk = [`${fmtNum(tokens.input)} → ${fmtNum(tokens.output)}`];
-          if (tokens.cache?.read) tk.push(`кэш ${fmtNum(tokens.cache.read)}`);
-          lines.push(`🧮 Токены: ${tk.join(" · ")}`);
-        }
-        if (Number.isFinite(cost)) lines.push(`💰 Стоимость: $${cost.toFixed(4)}`);
-        if (sessionID) lines.push(`🆔 Сессия: <code>${esc(sessionID)}</code>`);
-        if (info?.title) {
-          lines.push(`🏷 Название: ${esc(cleanMd(info.title, 100, true))}`);
-        }
-
-        let sttLine;
-        if (!voiceEnabled) sttLine = "выкл (TG_VOICE_ENABLED=0)";
-        else if (!sttUrl) sttLine = "не настроен";
-        else {
-          const target = localSttTarget();
-          if (target) {
-            const up = await sttHealthy(target.base);
-            sttLine = `вкл · локальный (${up ? "на связи" : "не отвечает"})`;
-          } else {
-            let host = sttUrl;
-            try {
-              host = new URL(sttUrl).host;
-            } catch {}
-            sttLine = `вкл · внешний (${esc(host)})`;
-          }
-        }
-        lines.push(`🎤 Голос: ${sttLine}`);
-
+        const card = await buildInfoCard(sessionID, chatId, threadId);
         const res = await callTg("sendMessage", {
           chat_id: chatId,
           ...threadField,
-          text: lines.join("\n").slice(0, 4000),
+          text: card.text,
           parse_mode: "HTML",
-          reply_markup: CLOSE_KEYBOARD,
+          reply_markup: INFO_CARD_KEYBOARD,
           reply_parameters: {
             message_id: messageId,
             allow_sending_without_reply: true,
           },
         });
+        if (res.ok) saveMessage(chatId, res.result?.message_id, sessionID);
         dbg(
           `callback info session=${sessionID || "-"} ok=${res.ok} msg=${res.result?.message_id || "-"}`
         );
         await answer(res.ok ? "Инфо отправлено" : "Не удалось отправить инфо");
+        return;
+      }
+
+      if (data === "info_refresh") {
+        const sessionID = readJson(messagesFile, {})[`${chatId}|${messageId}`];
+        const card = await buildInfoCard(sessionID, chatId, threadId);
+        const edit = await callTg("editMessageText", {
+          chat_id: chatId,
+          message_id: messageId,
+          text: card.text,
+          parse_mode: "HTML",
+          reply_markup: INFO_CARD_KEYBOARD,
+        });
+        if (edit.ok) await answer("Обновлено");
+        else if (/not modified/i.test(edit.description || "")) await answer("Без изменений");
+        else await answer("Не удалось обновить");
+        return;
+      }
+
+      if (data === "diff") {
+        const sessionID = readJson(messagesFile, {})[`${chatId}|${messageId}`];
+        const info = sessionID ? await getSessionInfo(sessionID) : undefined;
+        const projectDir = info?.location?.directory || topicProjectDir(chatId, threadId);
+        if (!projectDir) {
+          await answer("Проект не найден");
+          return;
+        }
+        let branch = "";
+        let diff = "";
+        try {
+          branch = execSync("git rev-parse --abbrev-ref HEAD", {
+            cwd: projectDir,
+            stdio: ["ignore", "pipe", "ignore"],
+          })
+            .toString()
+            .trim();
+        } catch {}
+        try {
+          diff = execSync("git -c core.quotepath=false diff HEAD --no-color --no-ext-diff", {
+            cwd: projectDir,
+            stdio: ["ignore", "pipe", "pipe"],
+            maxBuffer: 20 * 1024 * 1024,
+          }).toString();
+        } catch {
+          try {
+            diff = execSync("git -c core.quotepath=false diff --no-color --no-ext-diff", {
+              cwd: projectDir,
+              stdio: ["ignore", "pipe", "pipe"],
+              maxBuffer: 20 * 1024 * 1024,
+            }).toString();
+          } catch (e) {
+            dbg(`diff error: ${e?.message || e}`);
+            await answer("Не удалось получить git diff", true);
+            return;
+          }
+        }
+        if (!diff.trim()) {
+          await answer("Изменений нет");
+          return;
+        }
+        const LIMIT = 1000000;
+        const truncated = diff.length > LIMIT;
+        if (truncated) diff = diff.slice(0, LIMIT) + "\n\n... (diff truncated to 1 MB)\n";
+        mkdirSync(inboxDir, { recursive: true });
+        const tmp = join(inboxDir, `tg-diff-${Date.now()}.patch`);
+        try {
+          writeFileSync(tmp, diff, "utf8");
+          const fields = {
+            chat_id: chatId,
+            caption: `📄 git diff · ${branch || "HEAD"}${truncated ? " (truncated)" : ""}`,
+            reply_parameters: {
+              message_id: messageId,
+              allow_sending_without_reply: true,
+            },
+          };
+          if (threadId) fields.message_thread_id = threadId;
+          const res = await callTgFile("sendDocument", fields, "document", tmp);
+          if (!res.ok) {
+            dbg(`diff send failed: ${res.description}`);
+            await answer("Не удалось отправить дифф");
+          } else {
+            await answer("Дифф отправлен");
+          }
+        } finally {
+          try {
+            unlinkSync(tmp);
+          } catch {}
+        }
+        return;
+      }
+
+      if (data === "compact") {
+        const sessionID = readJson(messagesFile, {})[`${chatId}|${messageId}`];
+        if (!sessionID) {
+          await answer("Сессия не найдена");
+          return;
+        }
+        try {
+          await ctx.session.compact({ sessionID });
+          dbg(`callback compact session=${sessionID}`);
+          await answer("Compact запущен");
+        } catch (e) {
+          dbg(`compact error session=${sessionID}: ${e?.message || e}`);
+          await answer("Не удалось запустить compact");
+        }
+        return;
+      }
+
+      if (data === "log") {
+        let tail = "";
+        try {
+          tail = readFileSync(debugFile, "utf8").slice(-2500);
+        } catch {}
+        if (!tail.trim()) {
+          await answer("Лог пуст");
+          return;
+        }
+        const res = await callTg("sendMessage", {
+          chat_id: chatId,
+          ...threadField,
+          parse_mode: "HTML",
+          text: `🧾 <b>Последние записи лога</b>\n<pre>${esc(tail)}</pre>`,
+          reply_parameters: {
+            message_id: messageId,
+            allow_sending_without_reply: true,
+          },
+        });
+        await answer(res.ok ? "Лог отправлен" : "Не удалось отправить лог");
         return;
       }
 
@@ -1476,13 +1632,8 @@ export default {
         }
 
         // continue: пишем «Продолжай» в ту же сессию
-        try {
-          const r = await ctx.session.get({ sessionID });
-          if (!(r?.data || r)?.id) {
-            await answer("Сессия не найдена");
-            return;
-          }
-        } catch {
+        const sInfo = await getSessionInfo(sessionID);
+        if (!sInfo?.id) {
           await answer("Сессия недоступна");
           return;
         }
