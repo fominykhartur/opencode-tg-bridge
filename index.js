@@ -9,6 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -753,6 +754,68 @@ function readTopics() {
   return readJson(topicsFile, {});
 }
 
+// В OpenCode 2.1.4 у plugin ctx ещё нет ctx.session.form, поэтому ответ на форму
+// отправляем через локальный HTTP API (Basic-авторизация паролем из service.json).
+let apiBaseCache = "";
+
+function opencodeApiBase() {
+  if (apiBaseCache) return apiBaseCache;
+  try {
+    const out = execSync("opencode api get /api/info", {
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 8000,
+    }).toString();
+    const j = JSON.parse(out);
+    if (j?.urls?.[0]) apiBaseCache = j.urls[0];
+  } catch (e) {
+    dbg(`api info error: ${e?.message || e}`);
+  }
+  return apiBaseCache;
+}
+
+function opencodeApiAuthHeader() {
+  try {
+    const f = join(homedir(), ".config", "opencode", "service.json");
+    const j = JSON.parse(readFileSync(f, "utf8"));
+    if (j?.password) {
+      return "Basic " + Buffer.from("opencode:" + j.password).toString("base64");
+    }
+  } catch {}
+  return "";
+}
+
+async function replyFormHttp(sessionID, formID, answer) {
+  const base = opencodeApiBase();
+  if (!base) return { ok: false, description: "API URL не найден" };
+  const headers = { "Content-Type": "application/json" };
+  const auth = opencodeApiAuthHeader();
+  if (auth) headers.Authorization = auth;
+  try {
+    const res = await fetch(
+      `${base}/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}/reply`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ answer }),
+      }
+    );
+    if (res.status === 204 || res.ok) return { ok: true };
+    let desc = `HTTP ${res.status}`;
+    try {
+      const j = await res.json();
+      desc =
+        j?.message ||
+        j?.error?.message ||
+        (typeof j?.error === "string" ? j.error : "") ||
+        desc;
+    } catch {}
+    return { ok: false, description: desc };
+  } catch (e) {
+    apiBaseCache = "";
+    return { ok: false, description: e?.message || String(e) };
+  }
+}
+
 function updatePending(fn) {
   const map = readJson(pendingFile, {});
   fn(map);
@@ -1179,6 +1242,18 @@ export default {
       } catch {
         return undefined;
       }
+    };
+
+    const submitFormReply = async (sessionID, formID, answer) => {
+      if (ctx.session?.form?.reply) {
+        try {
+          await ctx.session.form.reply({ sessionID, formID, answer });
+          return { ok: true };
+        } catch (e) {
+          return { ok: false, description: e?.message || String(e) };
+        }
+      }
+      return await replyFormHttp(sessionID, formID, answer);
     };
 
     const editCardMsg = async (chatId, messageId, text, keyboard) => {
@@ -2151,15 +2226,12 @@ export default {
           await answer("Вопрос уже неактуален");
           return;
         }
-        try {
-          await ctx.session.form.reply({
-            sessionID: entry.sessionID,
-            formID: entry.formID,
-            answer: { [entry.key]: entry.value },
-          });
-        } catch (e) {
-          dbg(`form reply error id=${entry.formID}: ${e?.message || e}`);
-          await answer("Не удалось ответить (форма неактуальна?)");
+        const rr = await submitFormReply(entry.sessionID, entry.formID, {
+          [entry.key]: entry.value,
+        });
+        if (!rr.ok) {
+          dbg(`form reply error id=${entry.formID}: ${rr.description}`);
+          await answer("Не удалось ответить: " + String(rr.description || "").slice(0, 120));
           return;
         }
         dbg(
@@ -2311,30 +2383,25 @@ export default {
         const pendingKey = `${chatId}|${threadId || 0}`;
         const pendingText = readJson(pendingFile, {}).formText?.[pendingKey];
         if (pendingText?.formID) {
-          try {
-            await ctx.session.form.reply({
-              sessionID: pendingText.sessionID,
-              formID: pendingText.formID,
-              answer: { [pendingText.key]: text },
-            });
-            updatePending((map) => {
-              if (map.formText) delete map.formText[pendingKey];
-            });
+          const rr = await submitFormReply(pendingText.sessionID, pendingText.formID, {
+            [pendingText.key]: text,
+          });
+          updatePending((map) => {
+            if (map.formText) delete map.formText[pendingKey];
+          });
+          if (rr.ok) {
             await callTg("sendMessage", {
               chat_id: chatId,
               ...threadField,
               text: "✅ Ответ отправлен",
             });
             dbg(`form text reply id=${pendingText.formID} key=${pendingText.key}`);
-          } catch (e) {
-            dbg(`form text reply error id=${pendingText.formID}: ${e?.message || e}`);
-            updatePending((map) => {
-              if (map.formText) delete map.formText[pendingKey];
-            });
+          } else {
+            dbg(`form text reply error id=${pendingText.formID}: ${rr.description}`);
             await callTg("sendMessage", {
               chat_id: chatId,
               ...threadField,
-              text: `⚠️ Не удалось отправить ответ: ${e?.message || e}`,
+              text: `⚠️ Не удалось отправить ответ: ${rr.description}`,
             });
           }
           return;
