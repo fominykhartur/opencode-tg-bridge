@@ -758,18 +758,49 @@ function readTopics() {
 // отправляем через локальный HTTP API (Basic-авторизация паролем из service.json).
 let apiBaseCache = "";
 
-function opencodeApiBase() {
-  if (apiBaseCache) return apiBaseCache;
+function discoverApiBase() {
+  const env = process.env.OPENCODE_API_URL;
+  if (env) return env.replace(/\/+$/, "");
+  const pid = process.pid;
   try {
-    const out = execSync("opencode api get /api/info", {
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 8000,
-    }).toString();
-    const j = JSON.parse(out);
-    if (j?.urls?.[0]) apiBaseCache = j.urls[0];
+    if (process.platform === "win32") {
+      // Нельзя запускать `opencode api` из процесса сервера: он блокирует event loop
+      // родителя и CLI решает, что сервис завис, после чего перезапускает его.
+      const out = execSync("netstat -ano -p tcp", {
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 5000,
+      }).toString();
+      const found = [];
+      for (const line of out.split(/\r?\n/)) {
+        const m = line.match(/^\s*TCP\s+(\S+):(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i);
+        if (!m || Number(m[3]) !== pid) continue;
+        let host = m[1];
+        if (host === "0.0.0.0" || host === "::" || host === "[::]") host = "127.0.0.1";
+        const url = `http://${host}:${m[2]}`;
+        if (host.startsWith("127.") || host === "::1" || host === "[::1]") return url;
+        found.push(url);
+      }
+      if (found.length) return found[0];
+    } else {
+      const out = execSync("ss -ltnp", {
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 5000,
+      }).toString();
+      const rePid = new RegExp(`pid=${pid}(,|\\s|$)`);
+      for (const line of out.split(/\r?\n/)) {
+        if (!rePid.test(line)) continue;
+        const m = line.match(/(?:127\.0\.0\.1|0\.0\.0\.0|\*|\[::1?\]|\*):(\d+)/);
+        if (m) return `http://127.0.0.1:${m[1]}`;
+      }
+    }
   } catch (e) {
-    dbg(`api info error: ${e?.message || e}`);
+    dbg(`api base discover error: ${e?.message || e}`);
   }
+  return "";
+}
+
+function opencodeApiBase() {
+  if (!apiBaseCache) apiBaseCache = discoverApiBase();
   return apiBaseCache;
 }
 
