@@ -171,10 +171,18 @@ function fmtNum(n) {
 }
 
 const INFO_KEYBOARD = {
-  inline_keyboard: [[{ text: "ℹ️ Инфо", callback_data: "info" }]],
+  inline_keyboard: [
+    [
+      { text: "ℹ️ Инфо", callback_data: "info" },
+      { text: "▶️ Продолжить", callback_data: "continue" },
+    ],
+  ],
 };
 const CLOSE_KEYBOARD = {
   inline_keyboard: [[{ text: "🗑 Скрыть", callback_data: "close" }]],
+};
+const STOP_KEYBOARD = {
+  inline_keyboard: [[{ text: "⏹ Остановить", callback_data: "stop" }]],
 };
 
 function formatDuration(ms) {
@@ -778,8 +786,12 @@ function savePromptOrigin(sessionID, chatId, messageId, text) {
 
 function clearPromptOrigin(sessionID) {
   const map = readJson(promptsFile, {});
-  if (!map[sessionID]) return;
-  delete map[sessionID];
+  const o = map[sessionID];
+  if (!o) return;
+  delete o.chat;
+  delete o.message;
+  delete o.text;
+  if (!o.ackMessage) delete map[sessionID];
   try {
     writeFileSync(promptsFile, JSON.stringify(map));
   } catch {}
@@ -788,8 +800,7 @@ function clearPromptOrigin(sessionID) {
 function saveAck(sessionID, chatId, messageId) {
   if (!sessionID || !messageId) return;
   const map = readJson(promptsFile, {});
-  const o = map[sessionID];
-  if (!o || String(o.chat) !== String(chatId)) return;
+  const o = map[sessionID] || (map[sessionID] = {});
   o.ackChat = String(chatId);
   o.ackMessage = messageId;
   try {
@@ -805,6 +816,7 @@ async function deleteAck(chatId, sessionID) {
   const ackMessage = o.ackMessage;
   delete o.ackMessage;
   delete o.ackChat;
+  if (!o.chat && !o.message) delete map[sessionID];
   try {
     writeFileSync(promptsFile, JSON.stringify(map));
   } catch {}
@@ -1102,12 +1114,17 @@ export default {
       try {
         const stream = await ctx.event.subscribe({
           signal: controller.signal,
-          types: ["session.execution.succeeded", "session.execution.failed"],
+          types: [
+            "session.execution.succeeded",
+            "session.execution.failed",
+            "session.execution.interrupted",
+          ],
         });
         for await (const event of stream) {
           if (
             event.type !== "session.execution.succeeded" &&
-            event.type !== "session.execution.failed"
+            event.type !== "session.execution.failed" &&
+            event.type !== "session.execution.interrupted"
           ) {
             continue;
           }
@@ -1254,6 +1271,16 @@ export default {
 
             await sendTgParts(parts, projectKey, projectName, sessionID, anchorIds);
             await sendFilesToTopics(outFiles, projectKey);
+          } else if (event.type === "session.execution.interrupted") {
+            const title = cleanMd(info?.title || "", 100, true) || projectName;
+            await sendTg(
+              `⏹ <b>${esc(title)}</b> — остановлено`,
+              projectKey,
+              projectName,
+              sessionID,
+              true,
+              true
+            );
           } else {
             const errText = cleanMd(event.data?.error?.message, 300, true);
             await sendTg(
@@ -1410,6 +1437,77 @@ export default {
           `callback info session=${sessionID || "-"} ok=${res.ok} msg=${res.result?.message_id || "-"}`
         );
         await answer(res.ok ? "Инфо отправлено" : "Не удалось отправить инфо");
+        return;
+      }
+
+      if (data === "stop" || data === "continue") {
+        const sessionID = readJson(messagesFile, {})[`${chatId}|${messageId}`];
+        if (!sessionID) {
+          await answer("Сессия не найдена (сообщение старое?)");
+          return;
+        }
+
+        if (data === "stop") {
+          try {
+            const r = await ctx.session.interrupt({ sessionID, resume: false });
+            const res = r?.data || r;
+            const interrupted = res?.interrupted;
+            dbg(`callback stop session=${sessionID} interrupted=${interrupted}`);
+            if (interrupted === false) {
+              await answer("Агент уже не выполняется");
+              await callTg("editMessageReplyMarkup", {
+                chat_id: chatId,
+                message_id: messageId,
+                reply_markup: { inline_keyboard: [] },
+              });
+              return;
+            }
+            await callTg("editMessageReplyMarkup", {
+              chat_id: chatId,
+              message_id: messageId,
+              reply_markup: { inline_keyboard: [] },
+            });
+            await answer("Останавливаю…");
+          } catch (e) {
+            dbg(`stop error session=${sessionID}: ${e?.message || e}`);
+            await answer("Не удалось остановить");
+          }
+          return;
+        }
+
+        // continue: пишем «Продолжай» в ту же сессию
+        try {
+          const r = await ctx.session.get({ sessionID });
+          if (!(r?.data || r)?.id) {
+            await answer("Сессия не найдена");
+            return;
+          }
+        } catch {
+          await answer("Сессия недоступна");
+          return;
+        }
+        const ack = await callTg("sendMessage", {
+          chat_id: chatId,
+          ...threadField,
+          parse_mode: "HTML",
+          text: "⏳ <b>Продолжаю…</b>",
+          reply_markup: STOP_KEYBOARD,
+          reply_parameters: {
+            message_id: messageId,
+            allow_sending_without_reply: true,
+          },
+        });
+        if (ack.ok) {
+          saveMessage(chatId, ack.result?.message_id, sessionID);
+          saveAck(sessionID, chatId, ack.result?.message_id);
+        }
+        try {
+          await ctx.session.prompt({ sessionID, text: "Продолжай" });
+          await answer("Продолжаю…");
+        } catch (e) {
+          dbg(`continue error session=${sessionID}: ${e?.message || e}`);
+          await answer("Не удалось продолжить", true);
+        }
         return;
       }
 
@@ -1587,6 +1685,7 @@ export default {
         chat_id: chatId,
         ...threadField,
         parse_mode: "HTML",
+        reply_markup: STOP_KEYBOARD,
         text: `⏳ <b>Принял:</b> ${esc(text.replace(/\s+/g, " ").slice(0, 200))}${incomingFiles.length ? ` (+${incomingFiles.length} 📎)` : ""}`,
       });
       if (ack.ok) {
