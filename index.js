@@ -1143,7 +1143,14 @@ async function sendTg(
 }
 
 // Отправляет карточку с произвольной inline-клавиатурой во все чаты; возвращает [chatId, messageId].
-async function sendTgCard(text, projectKey, topicName, sessionID, keyboard) {
+async function sendTgCard(
+  text,
+  projectKey,
+  topicName,
+  sessionID,
+  keyboard,
+  replyToPrompt = true
+) {
   const pairs = await Promise.all(
     chatIds.map(async (chatId) => [
       chatId,
@@ -1153,7 +1160,7 @@ async function sendTgCard(text, projectKey, topicName, sessionID, keyboard) {
         topicName,
         text,
         sessionID,
-        true,
+        replyToPrompt,
         undefined,
         false,
         keyboard,
@@ -1498,6 +1505,49 @@ export default {
       dbg(`form text asked id=${form.id} field=${field.key} cards=${sent.length}`);
     };
 
+    // Старт выполнения промта (в т.ч. из TUI/CLI): шлём сообщение «работаю…» с кнопкой остановки.
+    // Для промтов из Telegram такое сообщение (⏳ Принял / ⏳ Продолжаю) уже отправлено с кнопкой.
+    const onExecutionStarted = async (event) => {
+      const sessionID = event.data?.sessionID;
+      if (!sessionID) return;
+      const info = await fetchSession(sessionID);
+      if (!sameDir(event.location?.directory || info?.location?.directory)) return;
+      if (info?.parentID) return; // подсессии субагентов не уведомляем
+      const eventKey = event.id || `${event.type}|${sessionID}|${event.created || ""}`;
+      if (eventKey && !claimEvent(eventKey)) return;
+
+      if (readJson(promptsFile, {})[sessionID]?.ackMessage) {
+        dbg(`execution started session=${sessionID} (ack already sent)`);
+        return;
+      }
+
+      let lastUserText = "";
+      try {
+        const cr = await ctx.session.context({ sessionID });
+        const list = cr?.data || cr || [];
+        const lastUser = list.filter((m) => m?.type === "user").at(-1);
+        lastUserText = String(lastUser?.text || "").trim();
+      } catch {}
+
+      const title = cleanMd(info?.title || "", 100, true) || projectName;
+      const model = formatModelRef(info?.model);
+      const lines = [`⏳ <b>${esc(title)}</b> — работаю…`];
+      if (model) lines.push(`🧠 <code>${esc(model)}</code>`);
+      if (lastUserText) {
+        lines.push(`📝 <b>Запрос:</b> ${esc(cleanMd(lastUserText, 300, true))}`);
+      }
+      const cards = await sendTgCard(
+        lines.join("\n").slice(0, 4000),
+        projectKey,
+        projectName,
+        sessionID,
+        STOP_KEYBOARD,
+        false
+      );
+      for (const [chatId, messageId] of cards) saveAck(sessionID, chatId, messageId);
+      dbg(`execution started session=${sessionID} title=${title} cards=${cards.length}`);
+    };
+
     const onFormSettled = async (event) => {
       const d = event.data || {};
       const formID = d.id || d.formID;
@@ -1518,6 +1568,7 @@ export default {
         const stream = await ctx.event.subscribe({
           signal: controller.signal,
           types: [
+            "session.execution.started",
             "session.execution.succeeded",
             "session.execution.failed",
             "session.execution.interrupted",
@@ -1529,6 +1580,15 @@ export default {
           ],
         });
         for await (const event of stream) {
+          if (event.type === "session.execution.started") {
+            try {
+              await onExecutionStarted(event);
+            } catch (e) {
+              dbg(`event session.execution.started error: ${e?.message || e}`);
+              console.error(`[tg-bridge] session.execution.started: ${e?.message || e}`);
+            }
+            continue;
+          }
           if (
             event.type === "permission.asked" ||
             event.type === "permission.replied" ||
