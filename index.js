@@ -195,10 +195,13 @@ const INFO_CARD_KEYBOARD = {
       { text: "🤖 Агент", callback_data: "agent" },
     ],
     [
+      { text: "🎚 Режим", callback_data: "variant" },
       { text: "🧹 Compact", callback_data: "compact" },
-      { text: "🧾 Лог", callback_data: "log" },
     ],
-    [{ text: "🗑 Скрыть", callback_data: "close" }],
+    [
+      { text: "🧾 Лог", callback_data: "log" },
+      { text: "🗑 Скрыть", callback_data: "close" },
+    ],
   ],
 };
 const STOP_KEYBOARD = {
@@ -1952,9 +1955,11 @@ export default {
       if (
         data === "model" ||
         data === "agent" ||
+        data === "variant" ||
         data.startsWith("modp:") ||
         data.startsWith("modsel:") ||
         data.startsWith("modvar:") ||
+        data.startsWith("var:") ||
         data.startsWith("ag:")
       ) {
         const sessionID = readJson(messagesFile, {})[`${chatId}|${messageId}`];
@@ -1975,9 +1980,15 @@ export default {
           const card = await buildInfoCard(sessionID, chatId, threadId);
           await editCard(card.text, INFO_CARD_KEYBOARD);
         };
+        const findCurrentModelInfo = (models, cur) =>
+          models.find(
+            (m) =>
+              cur &&
+              m.providerID === cur.providerID &&
+              (m.id === cur.id || m.modelID === cur.id)
+          );
         const applyModelSwitch = async (model, variant) => {
-          const ref = { providerID: model.providerID, id: model.id };
-          if (variant) ref.variant = variant;
+          const ref = { providerID: model.providerID, id: model.id, variant: variant || "default" };
           try {
             await ctx.session.switchModel({ sessionID, model: ref });
           } catch (e) {
@@ -2119,6 +2130,73 @@ export default {
           const vIdx = Number(vRaw) || 0;
           const variant = vIdx > 0 ? model.variants?.[vIdx - 1]?.id : undefined;
           await applyModelSwitch(model, variant);
+          return;
+        }
+
+        if (data === "variant") {
+          const cur = info?.model;
+          if (!cur) {
+            await answer("Модель сессии неизвестна");
+            return;
+          }
+          const models = await loadModels();
+          const modelInfo = findCurrentModelInfo(models, cur);
+          const variants = Array.isArray(modelInfo?.variants) ? modelInfo.variants : [];
+          if (!variants.length) {
+            await answer("У этой модели нет режимов (только default)");
+            return;
+          }
+          const currentVariant = cur.variant || "default";
+          const all = [
+            { id: "default", label: "default" },
+            ...variants.map((v) => ({ id: v.id, label: v.id })),
+          ].filter((v) => v.id.length <= 50);
+          const rows = [];
+          for (let i = 0; i < all.length; i += 2) {
+            rows.push(
+              all.slice(i, i + 2).map((v) => ({
+                text: `${v.id === currentVariant ? "✅ " : ""}${v.label}`,
+                callback_data: `var:${v.id}`,
+              }))
+            );
+          }
+          rows.push([{ text: "⬅️ Назад", callback_data: "info_refresh" }]);
+          await editCard(
+            `🎚 <b>Режим модели</b>\n🧠 <code>${esc(`${cur.providerID}/${cur.id}`)}</code>${modelInfo?.name ? ` · ${esc(modelInfo.name)}` : ""}\nСейчас: <code>${esc(currentVariant)}</code>\n\nВыберите режим:`,
+            { inline_keyboard: rows }
+          );
+          await answer();
+          return;
+        }
+
+        if (data.startsWith("var:")) {
+          const wanted = data.slice(4);
+          const cur = info?.model;
+          if (!cur) {
+            await answer("Модель сессии неизвестна");
+            return;
+          }
+          const models = await loadModels();
+          const modelInfo = findCurrentModelInfo(models, cur);
+          const variants = Array.isArray(modelInfo?.variants) ? modelInfo.variants : [];
+          const allowed = new Set(["default", ...variants.map((v) => v.id)]);
+          if (!allowed.has(wanted)) {
+            await answer("Режим недоступен для текущей модели");
+            return;
+          }
+          const ref = { providerID: cur.providerID, id: cur.id, variant: wanted };
+          try {
+            await ctx.session.switchModel({ sessionID, model: ref });
+          } catch (e) {
+            dbg(`switch variant error session=${sessionID}: ${e?.message || e}`);
+            await answer("Не удалось переключить режим");
+            return;
+          }
+          dbg(
+            `switch variant=${wanted} model=${cur.providerID}/${cur.id} session=${sessionID}`
+          );
+          await restoreInfo();
+          await answer(`Режим: ${wanted}`);
           return;
         }
 
