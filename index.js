@@ -1175,12 +1175,12 @@ async function sendTgCard(
 }
 
 async function sendTgParts(parts, projectKey, topicName, sessionID, anchorIds) {
-  const firstMsgIds = new Map();
+  const prevMsgIds = new Map();
   for (let i = 0; i < parts.length; i++) {
     await Promise.all(
       chatIds.map(async (chatId) => {
         const anchor = i === 0 ? anchorIds?.get(chatId) : undefined;
-        const firstId = i > 0 ? firstMsgIds.get(chatId) : undefined;
+        const prevId = i > 0 ? prevMsgIds.get(chatId) : undefined;
         const msgId = await sendToChat(
           chatId,
           projectKey,
@@ -1188,10 +1188,10 @@ async function sendTgParts(parts, projectKey, topicName, sessionID, anchorIds) {
           parts[i],
           sessionID,
           i === 0 && !anchor,
-          i === 0 ? anchor : firstId,
+          i === 0 ? anchor : prevId,
           i === 0
         );
-        if (i === 0 && msgId) firstMsgIds.set(chatId, msgId);
+        if (msgId) prevMsgIds.set(chatId, msgId);
       })
     );
   }
